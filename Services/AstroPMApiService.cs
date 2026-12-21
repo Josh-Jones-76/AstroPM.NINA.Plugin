@@ -234,13 +234,14 @@ namespace AstroPM.NINA.Plugin.Services
             }
             catch (HttpRequestException ex)
             {
-                // "Actively refused" / connection-refused errors are almost always
-                // local: antivirus, Windows Firewall, or a corporate proxy blocking
-                // NINA.exe. Surface actionable guidance so the user has somewhere to start.
+                // "Refused" means the request reached our server and nothing answered: the
+                // server is down, not the user's network.
+                if (ServerStatus.IsServerDown(ex))
+                    return (false, ServerStatus.DownMessage, 0);
+                // Unreachable errors are almost always local: antivirus, Windows Firewall, or a
+                // corporate proxy blocking NINA.exe. Surface actionable guidance.
                 var msg = ex.Message ?? string.Empty;
-                if (msg.IndexOf("actively refused", StringComparison.OrdinalIgnoreCase) >= 0
-                    || msg.IndexOf("connection refused", StringComparison.OrdinalIgnoreCase) >= 0
-                    || msg.IndexOf("unreachable", StringComparison.OrdinalIgnoreCase) >= 0)
+                if (msg.IndexOf("unreachable", StringComparison.OrdinalIgnoreCase) >= 0)
                 {
                     return (false,
                         "Could not reach astro-pm.com. This is usually caused by antivirus, " +

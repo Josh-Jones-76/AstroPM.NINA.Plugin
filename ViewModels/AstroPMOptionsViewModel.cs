@@ -341,7 +341,9 @@ namespace AstroPM.NINA.Plugin.ViewModels
                 RebuildFilterOptions();
                 ApplyFilters();
                 var age = TargetCacheService.AgeDescription(cache.FetchedUtc);
-                SetStatus($"Offline Mode: Cached targets will be used (cached {age}).", StatusColors.Red);
+                SetStatus(reason == Services.ServerStatus.DownMessage
+                    ? $"{Services.ServerStatus.Title} Cached targets will be used (cached {age})."
+                    : $"Offline Mode: Cached targets will be used (cached {age}).", StatusColors.Red);
             }
             else
             {
@@ -355,6 +357,7 @@ namespace AstroPM.NINA.Plugin.ViewModels
 
         private static string FriendlyOfflineMessage(Exception ex)
         {
+            if (Services.ServerStatus.IsServerDown(ex)) return Services.ServerStatus.DownMessage;
             var m = ex.Message ?? string.Empty;
             if (ex is System.Net.Http.HttpRequestException
                 || m.IndexOf("No such host", StringComparison.OrdinalIgnoreCase) >= 0

@@ -143,7 +143,9 @@ namespace AstroPM.NINA.Plugin.Instructions
                 {
                     TargetCount = cache.Targets.Count;
                     var age = TargetCacheService.AgeDescription(cache.FetchedUtc);
-                    StatusText = $"Cloud unavailable — using cache from {age}";
+                    StatusText = ServerStatus.IsServerDown(ex)
+                        ? $"Astro PM server offline — using cache from {age}"
+                        : $"Cloud unavailable — using cache from {age}";
                     Logger.Warning($"AstroPM Refresh | Cloud failed ({ex.Message}), using cached targets from {age}");
                 }
                 else
@@ -152,7 +154,9 @@ namespace AstroPM.NINA.Plugin.Instructions
                     StatusText = $"Cloud unavailable — no cache available";
                     Logger.Error($"AstroPM Refresh | Cloud failed and no cache: {ex.Message}");
                 }
-                Notification.ShowWarning($"Astro PM Refresh: Could not reach cloud — {ex.Message}");
+                Notification.ShowWarning(ServerStatus.IsServerDown(ex)
+                    ? $"Astro PM Refresh: {ServerStatus.DownMessage}"
+                    : $"Astro PM Refresh: Could not reach cloud — {ex.Message}");
             }
 
             progress?.Report(new ApplicationStatus { Status = "" });

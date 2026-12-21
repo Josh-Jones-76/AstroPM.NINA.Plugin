@@ -821,7 +821,7 @@ namespace AstroPM.NINA.Plugin.ViewModels {
                         SetCacheOffline(null);
                     }
                 }
-            } catch (Exception) {
+            } catch (Exception ex) {
                 if (_allTargets.Count == 0) {
                     var cache = TargetCacheService.Load();
                     if (cache != null) {
@@ -829,7 +829,9 @@ namespace AstroPM.NINA.Plugin.ViewModels {
                         RebuildFilters();
                         SetCacheOffline(cache.FetchedUtc);
                     } else {
-                        StatusText = "No internet connection and no cached targets.";
+                        StatusText = Services.ServerStatus.IsServerDown(ex)
+                            ? Services.ServerStatus.DownMessage
+                            : "No internet connection and no cached targets.";
                         CacheStatusText = "Cloud Targets: No data cached yet";
                         CacheAvailable = false;
                         IsSimulating = false;
