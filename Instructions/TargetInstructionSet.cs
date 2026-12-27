@@ -696,6 +696,7 @@ namespace AstroPM.NINA.Plugin.Instructions {
             "Filter" => "Filter Change",
             "Triggers" => "Running Triggers",
             "Dither" => "Dithering",
+            "Parked" => "Mount Parked",
             "Image" => "Imaging",
             "Complete" => "Complete",
             _ => cmd,
@@ -1029,7 +1030,8 @@ namespace AstroPM.NINA.Plugin.Instructions {
             LivePanel = "";
             if (_blockSummaries != null) {
                 foreach (var bs in _blockSummaries) {
-                    if (bs.Status != "completed")
+                    // Keep why a block didn't run on screen; a restart used to blank it.
+                    if (bs.Status != "completed" && bs.Status?.StartsWith("skipped") != true)
                         bs.Status = "";
                 }
             }
@@ -1449,19 +1451,38 @@ namespace AstroPM.NINA.Plugin.Instructions {
 
             Action<string, TargetBlock> updateSimple = (cmd, b) => UpdateLiveStatus(cmd, b);
 
-            // Escalating backoff between center attempts. The first few retries fire quickly to
-            // shrug off transient blips (dome not yet synced, guider not settled, a momentary
-            // slew glitch); the later ones widen out for conditions that need tens of minutes to
-            // clear — a cloud band starving the plate solve of stars ("not enough stars"), or a
-            // mount left parked by a safety recovery that the user unparks after seeing the
-            // failure notification. Capped at 10 min per wait, ~34 min total; the block-end guard
-            // below abandons the ladder early once the window can't fit another retry, so long
-            // tails never overrun short blocks. The array length + 1 is the total attempt count.
-            int[] slewRetryDelaysSec = { 15, 15, 30, 60, 120, 300, 300, 600, 600 };
-            int maxSlewRetries = slewRetryDelaysSec.Length + 1; // 10 attempts
+            // Keep trying for as long as the block can still fit a sub (see SlewRetryDelaySec for the
+            // spacing). It used to give up after 10 tries (~34 min) and advance to the next block,
+            // and since the block index survives a sequence stop/start, a restart never came back:
+            // 12/26/26, a mount left parked at dusk cost a 4-hour block. Staying in the block also
+            // means a stop/start resumes it.
+            DateTime lastUsefulStart = LastUsefulBlockStart(block, actionEntries);
             bool slewSucceeded = false;
+            string giveUpReason = "slew failed";
+            int attempt = 0;
 
-            for (int attempt = 1; attempt <= maxSlewRetries; attempt++) {
+            while (!_skipBlock) {
+                token.ThrowIfCancellationRequested();
+
+                // A parked mount can't slew, and checking for it moves nothing — so watch for the
+                // unpark instead of spending slew attempts. Never unpark here: it may have been
+                // parked for safety.
+                if (IsMountParked()) {
+                    giveUpReason = "mount parked";
+                    await WaitForUnpark(block, lastUsefulStart, progress, token);
+                    if (_skipBlock || IsMountParked()) break;
+                    giveUpReason = "slew failed";
+                }
+
+                // Hours can pass between attempts — never slew to a target that has since set or
+                // climbed past its max altitude (the latter is a pier limit, so no override).
+                if (ExceedsMaxAltitude(block, DateTime.UtcNow, 60, latDeg, lonDeg, out _, out _)
+                    || (attempt > 0 && !constraintsOverridden && !IsTargetViable(block, latDeg, lonDeg, customHorizon))) {
+                    giveUpReason = "target out of limits";
+                    break;
+                }
+
+                attempt++;
                 try {
                     EnsureTrackingForSlew();
                     _mountTargetBlock = block;
@@ -1476,32 +1497,39 @@ namespace AstroPM.NINA.Plugin.Instructions {
                     throw; // User cancelled — don't retry
                 } catch (Exception ex) {
                     global::NINA.Core.Utility.Logger.Warning(
-                        $"AstroPM | Slew failed for {block.TargetName} (attempt {attempt}/{maxSlewRetries}): {ex.Message}");
+                        $"AstroPM | Slew failed for {block.TargetName} (attempt {attempt}): {ex.Message}");
+                    if (IsMountParked()) continue;   // parked mid-attempt: wait for the unpark above
 
-                    if (attempt < maxSlewRetries) {
-                        int delaySec = slewRetryDelaysSec[attempt - 1];
-                        // Don't bother waiting if the retry would land past the block's window
-                        if (DateTime.UtcNow.AddSeconds(delaySec) >= block.UtcEnd) {
-                            global::NINA.Core.Utility.Logger.Warning(
-                                $"AstroPM | Block window for {block.TargetName} ends before next retry — giving up early");
-                            break;
-                        }
-                        string delayLabel = delaySec >= 60 ? $"{delaySec / 60.0:0.#} min" : $"{delaySec}s";
-                        UpdateLiveStatus("Slew Error", block);
+                    int delaySec = SlewRetryDelaySec(attempt);
+                    var retryAt = DateTime.UtcNow.AddSeconds(delaySec);
+                    // Don't bother waiting if the retry would land too late to be useful
+                    if (retryAt >= lastUsefulStart) {
+                        global::NINA.Core.Utility.Logger.Warning(
+                            $"AstroPM | Block window for {block.TargetName} ends before next retry — giving up");
+                        break;
+                    }
+                    if (delaySec == SlewRetryLongDelaySec && SlewRetryDelaySec(attempt - 1) != SlewRetryLongDelaySec) {
+                        Notification.ShowWarning(
+                            $"Astro PM: slew/center on {block.TargetName} keeps failing ({ex.Message}). Retrying every {SlewRetryLongDelaySec / 60} min until the block ends.");
+                    }
+                    SetCurrentBlockStatus("slew failed, retrying...");
+                    UpdateLiveStatus("Slew Error", block);
+                    while (!_skipBlock && DateTime.UtcNow < retryAt) {
+                        var left = retryAt - DateTime.UtcNow;
+                        string leftLabel = left.TotalSeconds > 60 ? $"{Math.Ceiling(left.TotalMinutes):F0} min" : $"{Math.Max(0, left.TotalSeconds):F0}s";
                         progress?.Report(new ApplicationStatus {
-                            Status = $"Astro PM: Slew failed — retrying in {delayLabel} ({attempt}/{maxSlewRetries})..."
+                            Status = $"Astro PM: Slew failed — retrying in {leftLabel} (attempt {attempt})..."
                         });
-                        await Task.Delay(TimeSpan.FromSeconds(delaySec), token);
+                        await Task.Delay(TimeSpan.FromSeconds(Math.Clamp(left.TotalSeconds, 0.1, 5)), token);
                     }
                 }
             }
 
-            if (!slewSucceeded) {
+            if (!slewSucceeded && !_skipBlock) {
                 global::NINA.Core.Utility.Logger.Error(
-                    $"AstroPM | Slew failed after {maxSlewRetries} attempts — skipping block: {block.TargetName}");
-                global::NINA.Core.Utility.Notification.Notification.ShowError(
-                    $"AstroPM: Skipping {block.TargetName} — slew failed after {maxSlewRetries} attempts");
-                FinishBlock(block, skipped: true);
+                    $"AstroPM | Skipping block: {block.TargetName} — {giveUpReason} ({attempt} slew attempts)");
+                Notification.ShowError($"Astro PM: Skipping {block.TargetName} — {giveUpReason}");
+                FinishBlock(block, skipped: true, reason: giveUpReason);
                 _currentBlockIndex++;
                 return;
             }
@@ -1841,7 +1869,64 @@ namespace AstroPM.NINA.Plugin.Instructions {
             }
         }
 
-        private void FinishBlock(TargetBlock block, bool skipped) {
+        private const int SlewRetryLongDelaySec = 900;
+
+        /// <summary>Wait after the Nth failed slew/center. The first few retries are quick, to shrug
+        /// off transient blips (dome not synced, a momentary slew glitch); then they widen out to
+        /// every 15 min for conditions that take a while to clear, such as clouds.</summary>
+        internal static int SlewRetryDelaySec(int failedAttempts) => failedAttempts switch {
+            <= 2 => 15,
+            3 => 30,
+            4 => 60,
+            5 => 120,
+            6 or 7 => 300,
+            _ => SlewRetryLongDelaySec,
+        };
+
+        /// <summary>Latest moment worth starting the block: its shortest sub must still fit before
+        /// the block ends. The night's final block may run one sub over (see IsFinalBlock on the
+        /// exposure item), so there only the block end counts.</summary>
+        private DateTime LastUsefulBlockStart(TargetBlock block, List<SimLogEntry> actionEntries) {
+            if (block.UtcEnd >= _sessionEndUtc.AddSeconds(-60)) return block.UtcEnd;
+            var subs = actionEntries.Where(e => e.Command == "Image" || e.Command == "Bonus")
+                .Select(e => ParseExposureEntry(e).Item2).ToList();
+            return subs.Count == 0 ? block.UtcEnd : block.UtcEnd.AddSeconds(-subs.Min());
+        }
+
+        private bool IsMountParked() {
+            var info = _telescopeMediator?.GetInfo();
+            return info?.Connected == true && info.AtPark;
+        }
+
+        /// <summary>Holds the block while the mount is parked. Returns when it is unparked, when Skip
+        /// Block is pressed, or once it is too late to image; the caller checks which.</summary>
+        private async Task WaitForUnpark(TargetBlock block, DateTime giveUpAt,
+                IProgress<ApplicationStatus> progress, CancellationToken token) {
+            global::NINA.Core.Utility.Logger.Warning(
+                $"AstroPM | Mount is parked — holding block {block.TargetName} until it is unparked (gives up at {giveUpAt:HH:mm} UTC)");
+            Notification.ShowWarning($"Astro PM: the mount is parked. Unpark it to start {block.TargetName}.");
+            SetCurrentBlockStatus("mount parked, waiting...");
+            UpdateLiveStatus("Parked", block);
+            var since = DateTime.UtcNow;
+            while (!_skipBlock && DateTime.UtcNow < giveUpAt && IsMountParked()) {
+                progress?.Report(new ApplicationStatus {
+                    Status = $"Astro PM: Mount is parked — waiting for unpark to start {block.TargetName}..."
+                });
+                await Task.Delay(TimeSpan.FromSeconds(5), token);
+            }
+            if (!_skipBlock && !IsMountParked()) {
+                global::NINA.Core.Utility.Logger.Info(
+                    $"AstroPM | Mount unparked after {(DateTime.UtcNow - since).TotalMinutes:F1} min — starting {block.TargetName}");
+                SetCurrentBlockStatus("slewing...");
+            }
+        }
+
+        private void SetCurrentBlockStatus(string status) {
+            if (_blockSummaries != null && _currentBlockIndex < _blockSummaries.Count)
+                _blockSummaries[_currentBlockIndex].Status = status;
+        }
+
+        private void FinishBlock(TargetBlock block, bool skipped, string reason = null) {
             // Both skip flags are cleared here. Skip Block pressed during the pre-block wait used
             // to leave _skipWait set after the (early-returned) block, so the NEXT block skipped
             // its wait and viability gate too and slewed/imaged early. The early-return callers
@@ -1851,7 +1936,7 @@ namespace AstroPM.NINA.Plugin.Instructions {
             if (skipped) {
                 global::NINA.Core.Utility.Logger.Info($"AstroPM | Block skipped: {block.TargetName}");
                 if (_blockSummaries != null && _currentBlockIndex < _blockSummaries.Count)
-                    _blockSummaries[_currentBlockIndex].Status = "skipped";
+                    _blockSummaries[_currentBlockIndex].Status = reason == null ? "skipped" : $"skipped ({reason})";
                 _skipBlock = false;
             } else {
                 global::NINA.Core.Utility.Logger.Info($"AstroPM | Block complete: {block.TargetName}");
